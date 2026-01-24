@@ -71,6 +71,7 @@ class VRButton {
 					'local-floor',
 					'bounded-floor',
 					'layers',
+					'webgpu',
 					...( sessionInit.optionalFeatures || [] )
 				],
 			};
