@@ -12,12 +12,58 @@ import WebGPUBindingUtils from './utils/WebGPUBindingUtils.js';
 import WebGPUCapabilities from './utils/WebGPUCapabilities.js';
 import WebGPUPipelineUtils from './utils/WebGPUPipelineUtils.js';
 import WebGPUTextureUtils from './utils/WebGPUTextureUtils.js';
+import TexelCopyTextureInfo from './utils/TexelCopyTextureInfo.js';
 
 import { WebGPUCoordinateSystem, TimestampQuery, REVISION, HalfFloatType, Compatibility } from '../../constants.js';
 import WebGPUTimestampQueryPool from './utils/WebGPUTimestampQueryPool.js';
 import { error } from '../../utils.js';
 
 const _clearValue = { r: 0, g: 0, b: 0, a: 1 };
+
+// Pre-allocated objects to avoid per-frame GC pressure.
+// WebGPU descriptors are consumed synchronously, so reuse is safe.
+
+const _submitArray = [ null ];
+
+const _copySrc = new TexelCopyTextureInfo();
+const _copyDst = new TexelCopyTextureInfo();
+const _copySize = [ 0, 0 ];
+
+const _texCopyEncoderOptions = { label: '' };
+const _texCopySrc = new TexelCopyTextureInfo();
+const _texCopyDst = new TexelCopyTextureInfo();
+const _texCopySize = [ 0, 0, 0 ];
+
+const _clearEncoderOptions = { label: 'clear' };
+const _clearPassDescriptor = { colorAttachments: null, depthStencilAttachment: null };
+const _clearConfig = { loadOp: null, clearValue: null, depthLoadOp: undefined, depthClearValue: undefined, depthStoreOp: undefined, stencilLoadOp: undefined, stencilClearValue: undefined, stencilStoreOp: undefined };
+
+const _timestampWrites = { querySet: null, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 0 };
+
+const _indirectOffsets = [ 0 ];
+const _bundles = [];
+const _singleBundleArray = [ null ];
+
+const _viewDescriptor = { label: '', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1, dimension: null, depthOrArrayLayers: undefined };
+const _depthViewOptions = { dimension: undefined, arrayLayerCount: undefined, baseArrayLayer: undefined };
+
+function _resetCurrentSets( sets ) {
+
+	sets.attributes.length = 0;
+	sets.bindingGroups.length = 0;
+	sets.pipeline = null;
+	sets.index = null;
+	return sets;
+
+}
+
+function _submit( queue, commandBuffer ) {
+
+	_submitArray[ 0 ] = commandBuffer;
+	queue.submit( _submitArray );
+	_submitArray[ 0 ] = null;
+
+}
 
 /**
  * A backend implementation targeting WebGPU.
@@ -404,6 +450,10 @@ class WebGPUBackend extends Backend {
 
 		}
 
+		// Clear properties that may have been set externally (e.g. by beginRender)
+		descriptor.occlusionQuerySet = undefined;
+		descriptor.timestampWrites = undefined;
+
 		const colorAttachment = descriptor.colorAttachments[ 0 ];
 
 		if ( samples > 0 ) {
@@ -477,22 +527,21 @@ class WebGPUBackend extends Backend {
 
 				const textureData = this.get( textures[ i ] );
 
-				const viewDescriptor = {
-					label: `colorAttachment_${ i }`,
-					baseMipLevel: renderContext.activeMipmapLevel,
-					mipLevelCount: 1,
-					baseArrayLayer: renderContext.activeCubeFace,
-					arrayLayerCount: 1,
-					dimension: GPUTextureViewDimension.TwoD
-				};
+				_viewDescriptor.label = 'colorAttachment_' + i;
+				_viewDescriptor.baseMipLevel = renderContext.activeMipmapLevel;
+				_viewDescriptor.mipLevelCount = 1;
+				_viewDescriptor.baseArrayLayer = renderContext.activeCubeFace;
+				_viewDescriptor.arrayLayerCount = 1;
+				_viewDescriptor.dimension = GPUTextureViewDimension.TwoD;
+				_viewDescriptor.depthOrArrayLayers = undefined;
 
 				if ( renderTarget.isRenderTarget3D ) {
 
 					sliceIndex = renderContext.activeCubeFace;
 
-					viewDescriptor.baseArrayLayer = 0;
-					viewDescriptor.dimension = GPUTextureViewDimension.ThreeD;
-					viewDescriptor.depthOrArrayLayers = textures[ i ].image.depth;
+					_viewDescriptor.baseArrayLayer = 0;
+					_viewDescriptor.dimension = GPUTextureViewDimension.ThreeD;
+					_viewDescriptor.depthOrArrayLayers = textures[ i ].image.depth;
 
 				} else if ( renderTarget.isRenderTarget && textures[ i ].image.depth > 1 ) {
 
@@ -501,13 +550,12 @@ class WebGPUBackend extends Backend {
 						const cameras = renderContext.camera.cameras;
 						for ( let layer = 0; layer < cameras.length; layer ++ ) {
 
-							const layerViewDescriptor = {
-								...viewDescriptor,
-								baseArrayLayer: layer,
-								arrayLayerCount: 1,
-								dimension: GPUTextureViewDimension.TwoD
-							};
-							const textureView = textureData.texture.createView( layerViewDescriptor );
+							_viewDescriptor.baseArrayLayer = layer;
+							_viewDescriptor.arrayLayerCount = 1;
+							_viewDescriptor.dimension = GPUTextureViewDimension.TwoD;
+							_viewDescriptor.depthOrArrayLayers = undefined;
+
+							const textureView = textureData.texture.createView( _viewDescriptor );
 							textureViews.push( {
 								view: textureView,
 								resolveTarget: undefined,
@@ -518,8 +566,8 @@ class WebGPUBackend extends Backend {
 
 					} else {
 
-						viewDescriptor.dimension = GPUTextureViewDimension.TwoDArray;
-						viewDescriptor.depthOrArrayLayers = textures[ i ].image.depth;
+						_viewDescriptor.dimension = GPUTextureViewDimension.TwoDArray;
+						_viewDescriptor.depthOrArrayLayers = textures[ i ].image.depth;
 
 					}
 
@@ -527,7 +575,7 @@ class WebGPUBackend extends Backend {
 
 				if ( isRenderCameraDepthArray !== true ) {
 
-					const textureView = textureData.texture.createView( viewDescriptor );
+					const textureView = textureData.texture.createView( _viewDescriptor );
 
 					let view, resolveTarget;
 
@@ -558,16 +606,22 @@ class WebGPUBackend extends Backend {
 			if ( renderContext.depth ) {
 
 				const depthTextureData = this.get( renderContext.depthTexture );
-				const options = {};
+
+				// Reset then apply only when needed so createView() sees undefined for
+				// unset fields rather than leftovers from a prior call.
+				_depthViewOptions.dimension = undefined;
+				_depthViewOptions.arrayLayerCount = undefined;
+				_depthViewOptions.baseArrayLayer = undefined;
+
 				if ( renderContext.depthTexture.isArrayTexture || renderContext.depthTexture.isCubeTexture ) {
 
-					options.dimension = GPUTextureViewDimension.TwoD;
-					options.arrayLayerCount = 1;
-					options.baseArrayLayer = renderContext.activeCubeFace;
+					_depthViewOptions.dimension = GPUTextureViewDimension.TwoD;
+					_depthViewOptions.arrayLayerCount = 1;
+					_depthViewOptions.baseArrayLayer = renderContext.activeCubeFace;
 
 				}
 
-				descriptorBase.depthStencilView = depthTextureData.texture.createView( options );
+				descriptorBase.depthStencilView = depthTextureData.texture.createView( _depthViewOptions );
 
 			}
 
@@ -581,38 +635,58 @@ class WebGPUBackend extends Backend {
 
 		}
 
-		const descriptor = {
-			colorAttachments: []
-		};
+		// Reuse or create the descriptor object and its color attachment objects
+		let descriptor = descriptorBase.descriptor;
 
-		// Apply dynamic properties to cached views
-		for ( let i = 0; i < descriptorBase.textureViews.length; i ++ ) {
+		if ( descriptor === undefined ) {
 
-			const viewInfo = descriptorBase.textureViews[ i ];
+			descriptor = { colorAttachments: [] };
 
-			let clearValue = { r: 0, g: 0, b: 0, a: 1 };
-			if ( i === 0 && colorAttachmentsConfig.clearValue ) {
+			if ( descriptorBase.depthStencilView ) {
 
-				clearValue = colorAttachmentsConfig.clearValue;
+				descriptor.depthStencilAttachment = { view: null };
 
 			}
 
-			descriptor.colorAttachments.push( {
-				view: viewInfo.view,
-				depthSlice: viewInfo.depthSlice,
-				resolveTarget: viewInfo.resolveTarget,
-				loadOp: colorAttachmentsConfig.loadOp || GPULoadOp.Load,
-				storeOp: colorAttachmentsConfig.storeOp || GPUStoreOp.Store,
-				clearValue: clearValue
-			} );
+			descriptorBase.descriptor = descriptor;
 
 		}
 
+		// Clear properties that may have been set externally (e.g. by beginRender)
+		descriptor.occlusionQuerySet = undefined;
+		descriptor.timestampWrites = undefined;
+
+		const colorAttachments = descriptor.colorAttachments;
+		const textureViews = descriptorBase.textureViews;
+
+		// Apply dynamic properties to cached views
+		for ( let i = 0; i < textureViews.length; i ++ ) {
+
+			const viewInfo = textureViews[ i ];
+
+			let attachment = colorAttachments[ i ];
+
+			if ( attachment === undefined ) {
+
+				attachment = { view: null, depthSlice: undefined, resolveTarget: undefined, loadOp: GPULoadOp.Load, storeOp: GPUStoreOp.Store, clearValue: _clearValue };
+				colorAttachments[ i ] = attachment;
+
+			}
+
+			attachment.view = viewInfo.view;
+			attachment.depthSlice = viewInfo.depthSlice;
+			attachment.resolveTarget = viewInfo.resolveTarget;
+			attachment.loadOp = colorAttachmentsConfig.loadOp || GPULoadOp.Load;
+			attachment.storeOp = colorAttachmentsConfig.storeOp || GPUStoreOp.Store;
+			attachment.clearValue = ( i === 0 && colorAttachmentsConfig.clearValue ) ? colorAttachmentsConfig.clearValue : _clearValue;
+
+		}
+
+		colorAttachments.length = textureViews.length;
+
 		if ( descriptorBase.depthStencilView ) {
 
-			descriptor.depthStencilAttachment = {
-				view: descriptorBase.depthStencilView
-			};
+			descriptor.depthStencilAttachment.view = descriptorBase.depthStencilView;
 
 		}
 
@@ -650,7 +724,14 @@ class WebGPUBackend extends Backend {
 
 			//
 
-			occlusionQuerySet = device.createQuerySet( { type: 'occlusion', count: occlusionQueryCount, label: `occlusionQuerySet_${ renderContext.id }` } );
+			if ( renderContextData.occlusionQuerySetDescriptor === undefined ) {
+
+				renderContextData.occlusionQuerySetDescriptor = { type: 'occlusion', count: 0, label: 'occlusionQuerySet_' + renderContext.id };
+
+			}
+
+			renderContextData.occlusionQuerySetDescriptor.count = occlusionQueryCount;
+			occlusionQuerySet = device.createQuerySet( renderContextData.occlusionQuerySetDescriptor );
 
 			renderContextData.occlusionQuerySet = occlusionQuerySet;
 			renderContextData.occlusionQueryIndex = 0;
@@ -772,7 +853,13 @@ class WebGPUBackend extends Backend {
 
 		//
 
-		const encoder = device.createCommandEncoder( { label: 'renderContext_' + renderContext.id } );
+		if ( renderContextData.encoderOptions === undefined ) {
+
+			renderContextData.encoderOptions = { label: 'renderContext_' + renderContext.id };
+
+		}
+
+		const encoder = device.createCommandEncoder( renderContextData.encoderOptions );
 
 		// shadow arrays - prepare bundle encoders for each camera in an array camera
 
@@ -791,8 +878,17 @@ class WebGPUBackend extends Backend {
 			}
 
 			// Create bundle encoders for each layer
-			renderContextData.bundleEncoders = [];
-			renderContextData.bundleSets = [];
+
+			if ( renderContextData.bundleEncoders === undefined ) {
+
+				renderContextData.bundleEncoders = [];
+				renderContextData.bundleSets = [];
+
+			} else {
+
+				renderContextData.bundleEncoders.length = 0;
+
+			}
 
 			// Create separate bundle encoders for each camera in the array
 			for ( let i = 0; i < cameras.length; i ++ ) {
@@ -802,18 +898,25 @@ class WebGPUBackend extends Backend {
 					'renderBundleArrayCamera_' + i
 				);
 
-				// Initialize state tracking for this bundle
-				const bundleSets = {
-					attributes: {},
-					bindingGroups: [],
-					pipeline: null,
-					index: null
-				};
+				// Reuse or create state tracking for this bundle
+				let bundleSets = renderContextData.bundleSets[ i ];
+
+				if ( bundleSets !== undefined ) {
+
+					_resetCurrentSets( bundleSets );
+
+				} else {
+
+					bundleSets = { attributes: [], bindingGroups: [], pipeline: null, index: null };
+					renderContextData.bundleSets[ i ] = bundleSets;
+
+				}
 
 				renderContextData.bundleEncoders.push( bundleEncoder );
-				renderContextData.bundleSets.push( bundleSets );
 
 			}
+
+			renderContextData.bundleSets.length = cameras.length;
 
 			// We'll complete the bundles in finishRender
 			renderContextData.currentPass = null;
@@ -841,8 +944,26 @@ class WebGPUBackend extends Backend {
 
 		renderContextData.descriptor = descriptor;
 		renderContextData.encoder = encoder;
-		renderContextData.currentSets = { attributes: {}, bindingGroups: [], pipeline: null, index: null };
-		renderContextData.renderBundles = [];
+
+		if ( renderContextData.currentSets !== undefined ) {
+
+			_resetCurrentSets( renderContextData.currentSets );
+
+		} else {
+
+			renderContextData.currentSets = { attributes: [], bindingGroups: [], pipeline: null, index: null };
+
+		}
+
+		if ( renderContextData.renderBundles !== undefined ) {
+
+			renderContextData.renderBundles.length = 0;
+
+		} else {
+
+			renderContextData.renderBundles = [];
+
+		}
 
 	}
 
@@ -860,7 +981,15 @@ class WebGPUBackend extends Backend {
 	_createDepthLayerDescriptors( renderContext, renderContextData, descriptor, cameras ) {
 
 		const depthStencilAttachment = descriptor.depthStencilAttachment;
-		renderContextData.layerDescriptors = [];
+		const baseColorAttachment = descriptor.colorAttachments[ 0 ];
+
+		if ( renderContextData.layerDescriptors === undefined ) {
+
+			renderContextData.layerDescriptors = [];
+
+		}
+
+		const layerDescriptors = renderContextData.layerDescriptors;
 
 		const depthTextureData = this.get( renderContext.depthTexture );
 		if ( ! depthTextureData.viewCache ) {
@@ -871,52 +1000,93 @@ class WebGPUBackend extends Backend {
 
 		for ( let i = 0; i < cameras.length; i ++ ) {
 
-			const layerDescriptor = {
-				...descriptor,
-				colorAttachments: [ {
-					...descriptor.colorAttachments[ 0 ],
-					view: descriptor.colorAttachments[ i ].view
-				} ]
-			};
+			let layerDescriptor = layerDescriptors[ i ];
 
-			if ( descriptor.depthStencilAttachment ) {
+			if ( layerDescriptor === undefined ) {
 
-				const layerIndex = i;
+				layerDescriptor = { colorAttachments: [ {} ] };
+				layerDescriptors[ i ] = layerDescriptor;
 
-				if ( ! depthTextureData.viewCache[ layerIndex ] ) {
+			}
 
-					depthTextureData.viewCache[ layerIndex ] = depthTextureData.texture.createView( {
-						dimension: GPUTextureViewDimension.TwoD,
-						baseArrayLayer: i,
-						arrayLayerCount: 1
-					} );
+			// Propagate base descriptor fields that aren't color/depth-stencil.
+			layerDescriptor.occlusionQuerySet = descriptor.occlusionQuerySet;
+			layerDescriptor.timestampWrites = descriptor.timestampWrites;
+
+			// Single color attachment per layer, with this layer's view.
+			const colorAttachment = layerDescriptor.colorAttachments[ 0 ];
+			colorAttachment.view = descriptor.colorAttachments[ i ].view;
+			colorAttachment.depthSlice = baseColorAttachment.depthSlice;
+			colorAttachment.resolveTarget = baseColorAttachment.resolveTarget;
+			colorAttachment.loadOp = baseColorAttachment.loadOp;
+			colorAttachment.storeOp = baseColorAttachment.storeOp;
+			colorAttachment.clearValue = baseColorAttachment.clearValue;
+
+			if ( depthStencilAttachment ) {
+
+				if ( ! depthTextureData.viewCache[ i ] ) {
+
+					_depthViewOptions.dimension = GPUTextureViewDimension.TwoD;
+					_depthViewOptions.baseArrayLayer = i;
+					_depthViewOptions.arrayLayerCount = 1;
+
+					depthTextureData.viewCache[ i ] = depthTextureData.texture.createView( _depthViewOptions );
 
 				}
 
-				layerDescriptor.depthStencilAttachment = {
-					view: depthTextureData.viewCache[ layerIndex ],
-					depthLoadOp: depthStencilAttachment.depthLoadOp || GPULoadOp.Clear,
-					depthStoreOp: depthStencilAttachment.depthStoreOp || GPUStoreOp.Store,
-					depthClearValue: depthStencilAttachment.depthClearValue || 1.0
-				};
+				let dsa = layerDescriptor.depthStencilAttachment;
+
+				if ( dsa === undefined ) {
+
+					dsa = {};
+					layerDescriptor.depthStencilAttachment = dsa;
+
+				}
+
+				dsa.view = depthTextureData.viewCache[ i ];
+				dsa.depthLoadOp = depthStencilAttachment.depthLoadOp || GPULoadOp.Clear;
+				dsa.depthStoreOp = depthStencilAttachment.depthStoreOp || GPUStoreOp.Store;
+				dsa.depthClearValue = depthStencilAttachment.depthClearValue || 1.0;
 
 				if ( renderContext.stencil ) {
 
-					layerDescriptor.depthStencilAttachment.stencilLoadOp = depthStencilAttachment.stencilLoadOp;
-					layerDescriptor.depthStencilAttachment.stencilStoreOp = depthStencilAttachment.stencilStoreOp;
-					layerDescriptor.depthStencilAttachment.stencilClearValue = depthStencilAttachment.stencilClearValue;
+					dsa.stencilLoadOp = depthStencilAttachment.stencilLoadOp;
+					dsa.stencilStoreOp = depthStencilAttachment.stencilStoreOp;
+					dsa.stencilClearValue = depthStencilAttachment.stencilClearValue;
+
+				} else {
+
+					dsa.stencilLoadOp = undefined;
+					dsa.stencilStoreOp = undefined;
+					dsa.stencilClearValue = undefined;
 
 				}
 
 			} else {
 
-				layerDescriptor.depthStencilAttachment = { ...depthStencilAttachment };
+				// Preserve prior behavior of spreading `depthStencilAttachment` when falsy (results in an empty object).
+				let dsa = layerDescriptor.depthStencilAttachment;
+
+				if ( dsa === undefined ) {
+
+					dsa = {};
+					layerDescriptor.depthStencilAttachment = dsa;
+
+				} else {
+
+					for ( const key in dsa ) delete dsa[ key ];
+
+				}
 
 			}
 
-			renderContextData.layerDescriptors.push( layerDescriptor );
-
 		}
+
+		// Drop stale entries if cameras.length shrank.
+		if ( layerDescriptors.length > cameras.length ) layerDescriptors.length = cameras.length;
+
+		// Also drop stale cached depth views beyond current camera count.
+		if ( depthTextureData.viewCache.length > cameras.length ) depthTextureData.viewCache.length = cameras.length;
 
 	}
 
@@ -1004,18 +1174,18 @@ class WebGPUBackend extends Backend {
 
 		if ( this._isRenderCameraDepthArray( renderContext ) === true ) {
 
-		  const bundles = [];
+		  _bundles.length = 0;
 
 		  for ( let i = 0; i < renderContextData.bundleEncoders.length; i ++ ) {
 
 				const bundleEncoder = renderContextData.bundleEncoders[ i ];
-				bundles.push( bundleEncoder.finish() );
+				_bundles.push( bundleEncoder.finish() );
 
 			}
 
 		  for ( let i = 0; i < renderContextData.layerDescriptors.length; i ++ ) {
 
-				if ( i < bundles.length ) {
+				if ( i < _bundles.length ) {
 
 					const layerDescriptor = renderContextData.layerDescriptors[ i ];
 					const renderPass = encoder.beginRenderPass( layerDescriptor );
@@ -1034,7 +1204,9 @@ class WebGPUBackend extends Backend {
 
 					}
 
-					renderPass.executeBundles( [ bundles[ i ] ] );
+					_singleBundleArray[ 0 ] = _bundles[ i ];
+					renderPass.executeBundles( _singleBundleArray );
+					_singleBundleArray[ 0 ] = null;
 
 					renderPass.end();
 
@@ -1090,7 +1262,7 @@ class WebGPUBackend extends Backend {
 
 		}
 
-		this.device.queue.submit( [ renderContextData.encoder.finish() ] );
+		_submit( this.device.queue, renderContextData.encoder.finish() );
 
 
 		//
@@ -1242,7 +1414,7 @@ class WebGPUBackend extends Backend {
 		const device = this.device;
 		const renderer = this.renderer;
 
-		let colorAttachments = [];
+		let colorAttachments;
 		let depthStencilAttachment;
 
 		let supportsDepth;
@@ -1289,28 +1461,32 @@ class WebGPUBackend extends Backend {
 			supportsDepth = renderTargetContext.depth;
 			supportsStencil = renderTargetContext.stencil;
 
-			const clearConfig = {
-				loadOp: color ? GPULoadOp.Clear : GPULoadOp.Load,
-				clearValue: color ? _clearValue : undefined
-			};
+			_clearConfig.loadOp = color ? GPULoadOp.Clear : GPULoadOp.Load;
+			_clearConfig.clearValue = color ? _clearValue : undefined;
+			_clearConfig.depthLoadOp = undefined;
+			_clearConfig.depthClearValue = undefined;
+			_clearConfig.depthStoreOp = undefined;
+			_clearConfig.stencilLoadOp = undefined;
+			_clearConfig.stencilClearValue = undefined;
+			_clearConfig.stencilStoreOp = undefined;
 
 			if ( supportsDepth ) {
 
-				clearConfig.depthLoadOp = depth ? GPULoadOp.Clear : GPULoadOp.Load;
-				clearConfig.depthClearValue = depth ? renderer.getClearDepth() : undefined;
-				clearConfig.depthStoreOp = GPUStoreOp.Store;
+				_clearConfig.depthLoadOp = depth ? GPULoadOp.Clear : GPULoadOp.Load;
+				_clearConfig.depthClearValue = depth ? renderer.getClearDepth() : undefined;
+				_clearConfig.depthStoreOp = GPUStoreOp.Store;
 
 			}
 
 			if ( supportsStencil ) {
 
-				clearConfig.stencilLoadOp = stencil ? GPULoadOp.Clear : GPULoadOp.Load;
-				clearConfig.stencilClearValue = stencil ? renderer.getClearStencil() : undefined;
-				clearConfig.stencilStoreOp = GPUStoreOp.Store;
+				_clearConfig.stencilLoadOp = stencil ? GPULoadOp.Clear : GPULoadOp.Load;
+				_clearConfig.stencilClearValue = stencil ? renderer.getClearStencil() : undefined;
+				_clearConfig.stencilStoreOp = GPUStoreOp.Store;
 
 			}
 
-			const descriptor = this._getRenderPassDescriptor( renderTargetContext, clearConfig );
+			const descriptor = this._getRenderPassDescriptor( renderTargetContext, _clearConfig );
 
 			colorAttachments = descriptor.colorAttachments;
 			depthStencilAttachment = descriptor.depthStencilAttachment;
@@ -1355,15 +1531,16 @@ class WebGPUBackend extends Backend {
 
 		//
 
-		const encoder = device.createCommandEncoder( { label: 'clear' } );
-		const currentPass = encoder.beginRenderPass( {
-			colorAttachments,
-			depthStencilAttachment
-		} );
+		const encoder = device.createCommandEncoder( _clearEncoderOptions );
+		_clearPassDescriptor.colorAttachments = colorAttachments;
+		_clearPassDescriptor.depthStencilAttachment = depthStencilAttachment;
+		const currentPass = encoder.beginRenderPass( _clearPassDescriptor );
+		_clearPassDescriptor.colorAttachments = null;
+		_clearPassDescriptor.depthStencilAttachment = null;
 
 		currentPass.end();
 
-		device.queue.submit( [ encoder.finish() ] );
+		_submit( device.queue, encoder.finish() );
 
 	}
 
@@ -1378,18 +1555,36 @@ class WebGPUBackend extends Backend {
 	beginCompute( computeGroup ) {
 
 		const groupGPU = this.get( computeGroup );
+		const traceComputeSteps = groupGPU.traceComputeSteps === true;
 
-		//
+		if ( groupGPU.encoderOptions === undefined ) {
 
-		const descriptor = {
-			label: 'computeGroup_' + computeGroup.id
-		};
+			const isComputeGroup = Array.isArray( computeGroup ) === true;
+			const computeGroupId = isComputeGroup ? computeGroup.map( computeNode => computeNode.id ).join( '_' ) : computeGroup.id;
+			const label = 'computeGroup_' + computeGroupId;
 
-		this.initTimestampQuery( TimestampQuery.COMPUTE, this.getTimestampUID( computeGroup ), descriptor );
+			groupGPU.encoderOptions = { label };
+			groupGPU.passDescriptor = { label };
+			groupGPU.isComputeGroup = isComputeGroup;
 
-		groupGPU.cmdEncoderGPU = this.device.createCommandEncoder( { label: 'computeGroup_' + computeGroup.id } );
+		}
 
-		groupGPU.passEncoderGPU = groupGPU.cmdEncoderGPU.beginComputePass( descriptor );
+		groupGPU.cmdEncoderGPU = this.device.createCommandEncoder( groupGPU.encoderOptions );
+		groupGPU.passEncoderGPU = null;
+		groupGPU.currentPipeline = null;
+
+		if ( groupGPU.isComputeGroup === false || traceComputeSteps === false ) {
+
+			const descriptor = groupGPU.passDescriptor;
+
+			// Clear properties that may have been set by initTimestampQuery on a previous call.
+			descriptor.timestampWrites = undefined;
+
+			this.initTimestampQuery( TimestampQuery.COMPUTE, this.getTimestampUID( computeGroup ), descriptor );
+
+			groupGPU.passEncoderGPU = groupGPU.cmdEncoderGPU.beginComputePass( descriptor );
+
+		}
 
 	}
 
@@ -1408,13 +1603,19 @@ class WebGPUBackend extends Backend {
 	compute( computeGroup, computeNode, bindings, pipeline, dispatchSize = null ) {
 
 		const computeNodeData = this.get( computeNode );
-		const { passEncoderGPU } = this.get( computeGroup );
+		const groupData = this.get( computeGroup );
+		const { passEncoderGPU } = groupData;
 
 		// pipeline
 
 		const pipelineGPU = this.get( pipeline ).pipeline;
 
-		this.pipelineUtils.setPipeline( passEncoderGPU, pipelineGPU );
+		if ( groupData.currentPipeline !== pipelineGPU ) {
+
+			passEncoderGPU.setPipeline( pipelineGPU );
+			groupData.currentPipeline = pipelineGPU;
+
+		}
 
 		// bind groups
 
@@ -1508,9 +1709,14 @@ class WebGPUBackend extends Backend {
 
 		const groupData = this.get( computeGroup );
 
-		groupData.passEncoderGPU.end();
+		if ( groupData.passEncoderGPU !== null ) {
 
-		this.device.queue.submit( [ groupData.cmdEncoderGPU.finish() ] );
+			groupData.passEncoderGPU.end();
+			groupData.passEncoderGPU = null;
+
+		}
+
+		_submit( this.device.queue, groupData.cmdEncoderGPU.finish() );
 
 	}
 
@@ -1536,8 +1742,12 @@ class WebGPUBackend extends Backend {
 		const hasIndex = ( index !== null );
 
 		// pipeline
-		this.pipelineUtils.setPipeline( passEncoderGPU, pipelineGPU );
-		currentSets.pipeline = pipelineGPU;
+		if ( currentSets.pipeline !== pipelineGPU ) {
+
+			passEncoderGPU.setPipeline( pipelineGPU );
+			currentSets.pipeline = pipelineGPU;
+
+		}
 
 		// bind groups
 		const currentBindingGroups = currentSets.bindingGroups;
@@ -1636,7 +1846,18 @@ class WebGPUBackend extends Backend {
 
 				const buffer = this.get( indirect ).buffer;
 				const indirectOffset = renderObject.getIndirectOffset();
-				const indirectOffsets = Array.isArray( indirectOffset ) ? indirectOffset : [ indirectOffset ];
+				let indirectOffsets;
+
+				if ( Array.isArray( indirectOffset ) ) {
+
+					indirectOffsets = indirectOffset;
+
+				} else {
+
+					_indirectOffsets[ 0 ] = indirectOffset;
+					indirectOffsets = _indirectOffsets;
+
+				}
 
 				for ( let i = 0; i < indirectOffsets.length; i ++ ) {
 
@@ -1662,7 +1883,18 @@ class WebGPUBackend extends Backend {
 
 				const buffer = this.get( indirect ).buffer;
 				const indirectOffset = renderObject.getIndirectOffset();
-				const indirectOffsets = Array.isArray( indirectOffset ) ? indirectOffset : [ indirectOffset ];
+				let indirectOffsets;
+
+				if ( Array.isArray( indirectOffset ) ) {
+
+					indirectOffsets = indirectOffset;
+
+				} else {
+
+					_indirectOffsets[ 0 ] = indirectOffset;
+					indirectOffsets = _indirectOffsets;
+
+				}
 
 				for ( let i = 0; i < indirectOffsets.length; i ++ ) {
 
@@ -2043,11 +2275,14 @@ class WebGPUBackend extends Backend {
 
 		const baseOffset = timestampQueryPool.allocateQueriesForContext( uid );
 
-		descriptor.timestampWrites = {
-			querySet: timestampQueryPool.querySet,
-			beginningOfPassWriteIndex: baseOffset,
-			endOfPassWriteIndex: baseOffset + 1,
-		};
+		if ( baseOffset !== null ) {
+
+			_timestampWrites.querySet = timestampQueryPool.querySet;
+			_timestampWrites.beginningOfPassWriteIndex = baseOffset;
+			_timestampWrites.endOfPassWriteIndex = baseOffset + 1;
+			descriptor.timestampWrites = _timestampWrites;
+
+		}
 
 	}
 
@@ -2134,7 +2369,17 @@ class WebGPUBackend extends Backend {
 		renderContextData._currentPass = renderContextData.currentPass;
 		renderContextData._currentSets = renderContextData.currentSets;
 
-		renderContextData.currentSets = { attributes: {}, bindingGroups: [], pipeline: null, index: null };
+		if ( renderContextData._bundleCurrentSets !== undefined ) {
+
+			_resetCurrentSets( renderContextData._bundleCurrentSets );
+
+		} else {
+
+			renderContextData._bundleCurrentSets = { attributes: [], bindingGroups: [], pipeline: null, index: null };
+
+		}
+
+		renderContextData.currentSets = renderContextData._bundleCurrentSets;
 		renderContextData.currentPass = this.pipelineUtils.createBundleEncoder( renderContext );
 
 	}
@@ -2452,30 +2697,24 @@ class WebGPUBackend extends Backend {
 
 		}
 
-		const encoder = this.device.createCommandEncoder( { label: 'copyTextureToTexture_' + srcTexture.id + '_' + dstTexture.id } );
+		_texCopyEncoderOptions.label = 'copyTextureToTexture_' + srcTexture.id + '_' + dstTexture.id;
+		const encoder = this.device.createCommandEncoder( _texCopyEncoderOptions );
 
 		const sourceGPU = this.get( srcTexture ).texture;
 		const destinationGPU = this.get( dstTexture ).texture;
 
-		encoder.copyTextureToTexture(
-			{
-				texture: sourceGPU,
-				mipLevel: srcLevel,
-				origin: { x: srcX, y: srcY, z: srcZ }
-			},
-			{
-				texture: destinationGPU,
-				mipLevel: dstLevel,
-				origin: { x: dstX, y: dstY, z: dstZ }
-			},
-			[
-				srcWidth,
-				srcHeight,
-				srcDepth
-			]
-		);
+		_texCopySrc.setTexture( sourceGPU ).setMipLevel( srcLevel ).setOrigin( srcX, srcY, srcZ );
+		_texCopyDst.setTexture( destinationGPU ).setMipLevel( dstLevel ).setOrigin( dstX, dstY, dstZ );
+		_texCopySize[ 0 ] = srcWidth;
+		_texCopySize[ 1 ] = srcHeight;
+		_texCopySize[ 2 ] = srcDepth;
 
-		this.device.queue.submit( [ encoder.finish() ] );
+		encoder.copyTextureToTexture( _texCopySrc, _texCopyDst, _texCopySize );
+
+		_texCopySrc.reset();
+		_texCopyDst.reset();
+
+		_submit( this.device.queue, encoder.finish() );
 
 		if ( dstLevel === 0 && dstTexture.generateMipmaps ) {
 
@@ -2544,23 +2783,27 @@ class WebGPUBackend extends Backend {
 
 		} else {
 
-			encoder = this.device.createCommandEncoder( { label: 'copyFramebufferToTexture_' + texture.id } );
+			const textureData = this.get( texture );
+
+			if ( textureData.copyEncoderOptions === undefined ) {
+
+				textureData.copyEncoderOptions = { label: 'copyFramebufferToTexture_' + texture.id };
+
+			}
+
+			encoder = this.device.createCommandEncoder( textureData.copyEncoderOptions );
 
 		}
 
-		encoder.copyTextureToTexture(
-			{
-				texture: sourceGPU,
-				origin: [ rectangle.x, rectangle.y, 0 ],
-			},
-			{
-				texture: destinationGPU
-			},
-			[
-				rectangle.z,
-				rectangle.w
-			]
-		);
+		_copySrc.setTexture( sourceGPU ).setOrigin( rectangle.x, rectangle.y, 0 );
+		_copyDst.setTexture( destinationGPU );
+		_copySize[ 0 ] = rectangle.z;
+		_copySize[ 1 ] = rectangle.w;
+
+		encoder.copyTextureToTexture( _copySrc, _copyDst, _copySize );
+
+		_copySrc.reset();
+		_copyDst.reset();
 
 		// mipmaps must be genereated with the same encoder otherwise the copied texture data
 		// might be out-of-sync, see #31768
@@ -2585,7 +2828,7 @@ class WebGPUBackend extends Backend {
 			if ( renderContext.stencil ) descriptor.depthStencilAttachment.stencilLoadOp = GPULoadOp.Load;
 
 			renderContextData.currentPass = encoder.beginRenderPass( descriptor );
-			renderContextData.currentSets = { attributes: {}, bindingGroups: [], pipeline: null, index: null };
+			_resetCurrentSets( renderContextData.currentSets );
 
 			if ( renderContext.viewport ) {
 
@@ -2601,7 +2844,7 @@ class WebGPUBackend extends Backend {
 
 		} else {
 
-			this.device.queue.submit( [ encoder.finish() ] );
+			_submit( this.device.queue, encoder.finish() );
 
 		}
 
